@@ -29,6 +29,7 @@ fi
 
 uv venv --python "${VYPER_PYTHON:-3.13}" .venv
 uv pip install -e .deps/vyper
+uv pip install -e .
 
 .venv/bin/vyper --version
 git -C .deps/vyper log -1 --oneline
