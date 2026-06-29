@@ -13,6 +13,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 CONTRACTS = (
     ROOT_DIR / "contracts" / "get_p_safe.vy",
     ROOT_DIR / "contracts" / "get_p_safe_asserted.vy",
+    ROOT_DIR / "contracts" / "get_p_safe_assumed.vy",
     ROOT_DIR / "contracts" / "get_p_unsafe.vy",
 )
 ARTIFACT_DIR = ROOT_DIR / "artifacts" / "latest"
@@ -44,6 +45,7 @@ class CompileResult:
     opt_level: str
     runtime_bytes: int
     assert_count: int
+    assume_count: int
     safeadd_mentions: int
     safesub_mentions: int
     overflow_guard_ops: int
@@ -142,6 +144,7 @@ def compile_contract(contract: Path, opt_level: str) -> CompileResult:
         opt_level=f"O{opt_level}",
         runtime_bytes=runtime_size(outputs["bytecode_runtime"]),
         assert_count=ir_text.count(" assert ") + ir_text.count("\nassert "),
+        assume_count=ir_text.count(" assume ") + ir_text.count("\nassume "),
         safeadd_mentions=ir_text.count("safeadd"),
         safesub_mentions=ir_text.count("safesub"),
         overflow_guard_ops=count_overflow_guard_ops(ir_text),
@@ -158,6 +161,7 @@ def write_summary(vyper_info: dict[str, str], results: list[CompileResult]) -> N
                 "opt_level": result.opt_level,
                 "runtime_bytes": result.runtime_bytes,
                 "final_ir_assert_count": result.assert_count,
+                "final_ir_assume_count": result.assume_count,
                 "safeadd_mentions": result.safeadd_mentions,
                 "safesub_mentions": result.safesub_mentions,
                 "coarse_guard_op_count": result.overflow_guard_ops,
@@ -177,15 +181,16 @@ def print_table(vyper_info: dict[str, str], results: list[CompileResult]) -> Non
     print(f"Commit: {vyper_info['commit_subject']}")
     print()
     print(
-        "contract                         opt  bytes  asserts  safeadd  safesub  guard-ish"
+        "contract                         opt  bytes  asserts  assumes  safeadd  safesub  guard-ish"
     )
-    print("-" * 81)
+    print("-" * 90)
     for result in results:
         print(
             f"{result.contract:<32} "
             f"{result.opt_level:<4} "
             f"{result.runtime_bytes:>5} "
             f"{result.assert_count:>8} "
+            f"{result.assume_count:>8} "
             f"{result.safeadd_mentions:>8} "
             f"{result.safesub_mentions:>8} "
             f"{result.overflow_guard_ops:>10}"

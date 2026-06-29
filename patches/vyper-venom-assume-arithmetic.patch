@@ -1,0 +1,334 @@
+diff --git a/vyper/ast/pre_parser.py b/vyper/ast/pre_parser.py
+index 900b5b4..62323b1 100644
+--- a/vyper/ast/pre_parser.py
++++ b/vyper/ast/pre_parser.py
+@@ -108,6 +108,22 @@ def _parse_pragma(comment_contents, settings, is_interface, code, start):
+     raise PragmaException(f"Unknown pragma `{pragma.split()[0]}`", *location)  # pragma: nocover
+ 
+ 
++def _rewrite_venom_assumes(code: str) -> str:
++    lines = []
++    pattern = re.compile(r"^(\s*)#\s*pragma\s+venom-assume\s+(.+?)(\r?\n?)$")
++
++    for line in code.splitlines(keepends=True):
++        match = pattern.match(line)
++        if match is None:
++            lines.append(line)
++            continue
++
++        indent, expression, newline = match.groups()
++        lines.append(f'{indent}assert {expression.strip()}, "venom-assume"{newline}')
++
++    return "".join(lines)
++
++
+ class ParserState(enum.Enum):
+     NOT_RUNNING = enum.auto()
+     START_SOON = enum.auto()
+@@ -269,6 +285,7 @@ class PreParser:
+             raise SyntaxException(e.args[0], code, e.args[1][0], e.args[1][1]) from e
+ 
+     def _parse(self, code: str):
++        code = _rewrite_venom_assumes(code)
+         adjustments: dict = {}
+         result: list[TokenInfo] = []
+         keyword_translations: dict[tuple[int, int], str] = {}
+diff --git a/vyper/codegen_venom/stmt.py b/vyper/codegen_venom/stmt.py
+index 4c13f0c..cf44200 100644
+--- a/vyper/codegen_venom/stmt.py
++++ b/vyper/codegen_venom/stmt.py
+@@ -1116,6 +1116,10 @@ class Stmt:
+         assert isinstance(node, vy_ast.Assert)
+         cond = Expr(node.test, self.ctx).lower_value()
+ 
++        if isinstance(node.msg, vy_ast.Str) and node.msg.value == "venom-assume":
++            self.builder.assume(cond)
++            return
++
+         if node.msg:
+             self._assert_with_reason(cond, node.msg)
+         else:
+diff --git a/vyper/venom/analysis/variable_range/analysis.py b/vyper/venom/analysis/variable_range/analysis.py
+index d1a92dd..1673520 100644
+--- a/vyper/venom/analysis/variable_range/analysis.py
++++ b/vyper/venom/analysis/variable_range/analysis.py
+@@ -123,6 +123,10 @@ class VariableRangeAnalysis(IRAnalysis):
+         for inst in bb.instructions:
+             self._inst_entry_env[inst] = self._copy_state(env)
+ 
++            if inst.opcode == "assume":
++                env = self._apply_condition(inst.operands[0], True, env)
++                continue
++
+             if inst.opcode == "phi" or not inst.has_outputs:
+                 continue
+ 
+diff --git a/vyper/venom/basicblock.py b/vyper/venom/basicblock.py
+index dd9f246..9079125 100644
+--- a/vyper/venom/basicblock.py
++++ b/vyper/venom/basicblock.py
+@@ -75,6 +75,7 @@ VOLATILE_INSTRUCTIONS = PARAM_INSTRUCTIONS | frozenset(
+         "invalid",
+         "revert",
+         "assert",
++        "assume",
+         "assert_unreachable",
+         "stop",
+         "dalloca",
+@@ -101,6 +102,7 @@ NO_OUTPUT_INSTRUCTIONS = frozenset(
+         "sink",
+         "revert",
+         "assert",
++        "assume",
+         "assert_unreachable",
+         "selfdestruct",
+         "stop",
+diff --git a/vyper/venom/builder.py b/vyper/venom/builder.py
+index 3d85b48..b1ce94e 100644
+--- a/vyper/venom/builder.py
++++ b/vyper/venom/builder.py
+@@ -324,6 +324,10 @@ class VenomBuilder:
+         """Assert condition (reverts if false)."""
+         self._emit("assert", cond)
+ 
++    def assume(self, cond: Operand) -> None:
++        """Assume condition for optimizer analysis without a runtime check."""
++        self._emit("assume", cond)
++
+     def assert_unreachable(self, cond: Operand) -> None:
+         """Assert unreachable code path."""
+         self._emit("assert_unreachable", cond)
+diff --git a/vyper/venom/optimization_levels/O2.py b/vyper/venom/optimization_levels/O2.py
+index 0e01af1..7fddb05 100644
+--- a/vyper/venom/optimization_levels/O2.py
++++ b/vyper/venom/optimization_levels/O2.py
+@@ -12,6 +12,7 @@ from vyper.venom.passes import (
+     AffineFoldingPass,
+     AlgebraicOptimizationPass,
+     AssertCombinerPass,
++    AssumeEliminationPass,
+     AssignElimination,
+     BranchOptimizationPass,
+     CFGNormalization,
+@@ -53,6 +54,7 @@ PASSES_O2: List[PassConfig] = [
+     AssignElimination,
+     AffineFoldingPass,
+     AlgebraicOptimizationPass,
++    AssumeEliminationPass,
+     LoadElimination,
+     PhiEliminationPass,
+     AssignElimination,
+diff --git a/vyper/venom/optimization_levels/O3.py b/vyper/venom/optimization_levels/O3.py
+index f45b9a5..d1c8761 100644
+--- a/vyper/venom/optimization_levels/O3.py
++++ b/vyper/venom/optimization_levels/O3.py
+@@ -13,6 +13,7 @@ from vyper.venom.passes import (
+     AlgebraicOptimizationPass,
+     AssertCombinerPass,
+     AssertEliminationPass,
++    AssumeEliminationPass,
+     AssignElimination,
+     BranchOptimizationPass,
+     CFGNormalization,
+@@ -59,6 +60,7 @@ PASSES_O3: List[PassConfig] = [
+     AlgebraicOptimizationPass,
+     AssertEliminationPass,
+     OverflowEliminationPass,
++    AssumeEliminationPass,
+     LoadElimination,
+     PhiEliminationPass,
+     AssignElimination,
+diff --git a/vyper/venom/optimization_levels/Os.py b/vyper/venom/optimization_levels/Os.py
+index 564d9d4..938be42 100644
+--- a/vyper/venom/optimization_levels/Os.py
++++ b/vyper/venom/optimization_levels/Os.py
+@@ -12,6 +12,7 @@ from vyper.venom.passes import (
+     AffineFoldingPass,
+     AlgebraicOptimizationPass,
+     AssertCombinerPass,
++    AssumeEliminationPass,
+     AssignElimination,
+     BranchOptimizationPass,
+     CFGNormalization,
+@@ -54,6 +55,7 @@ PASSES_Os: List[PassConfig] = [
+     AssignElimination,
+     AffineFoldingPass,
+     AlgebraicOptimizationPass,
++    AssumeEliminationPass,
+     LoadElimination,
+     PhiEliminationPass,
+     AssignElimination,
+diff --git a/vyper/venom/passes/__init__.py b/vyper/venom/passes/__init__.py
+index bb408d1..8eeb1e3 100644
+--- a/vyper/venom/passes/__init__.py
++++ b/vyper/venom/passes/__init__.py
+@@ -2,6 +2,7 @@ from .affine_folding import AffineFoldingPass
+ from .algebraic_optimization import AlgebraicOptimizationPass
+ from .assert_combiner import AssertCombinerPass
+ from .assert_elimination import AssertEliminationPass
++from .assume_elimination import AssumeEliminationPass
+ from .assign_elimination import AssignElimination
+ from .branch_optimization import BranchOptimizationPass
+ from .cfg_normalization import CFGNormalization
+diff --git a/vyper/venom/passes/overflow_elimination.py b/vyper/venom/passes/overflow_elimination.py
+index 2d6f142..b42d5f9 100644
+--- a/vyper/venom/passes/overflow_elimination.py
++++ b/vyper/venom/passes/overflow_elimination.py
+@@ -21,8 +21,8 @@ from vyper.venom.analysis.variable_range.value_range import UNSIGNED_MAX, ValueR
+ from vyper.venom.basicblock import IRInstruction, IROperand, IRVariable
+ from vyper.venom.passes.base_pass import IRPass
+ 
+-# Error messages for overflow checks that can be eliminated
+-_ELIMINABLE_ERROR_MSGS = {"safeadd", "safesub"}
++# Error messages for arithmetic checks that can be eliminated
++_ELIMINABLE_ERROR_MSGS = {"safeadd", "safesub", "safemul", "safediv"}
+ 
+ 
+ class OverflowEliminationPass(IRPass):
+@@ -65,13 +65,18 @@ class OverflowEliminationPass(IRPass):
+         Try to eliminate an overflow check assertion.
+         Returns True if the assertion can be safely removed.
+         """
+-        # If an error message is set, only consider safeadd/safesub checks
++        # If an error message is set, only consider known arithmetic checks.
+         if (
+             assert_inst.error_msg is not None
+             and assert_inst.error_msg not in _ELIMINABLE_ERROR_MSGS
+         ):
+             return False
+ 
++        if assert_inst.error_msg == "safediv":
++            return self._try_eliminate_divisor_check(assert_inst)
++        if assert_inst.error_msg == "safemul":
++            return self._try_eliminate_mul_overflow(assert_inst)
++
+         operand = assert_inst.operands[0]
+ 
+         # Pattern: assert %ok where %ok = iszero %cmp
+@@ -171,15 +176,100 @@ class OverflowEliminationPass(IRPass):
+         # If min(x) >= max(y), underflow is impossible
+         return x_range.lo >= y_range.hi
+ 
++    def _try_eliminate_mul_overflow(self, assert_inst: IRInstruction) -> bool:
++        operand = assert_inst.operands[0]
++        or_inst = self._get_producer(operand)
++        if or_inst is None or or_inst.opcode != "or":
++            return False
++
++        for div_check_op, zero_check_op in (
++            (or_inst.operands[-1], or_inst.operands[-2]),
++            (or_inst.operands[-2], or_inst.operands[-1]),
++        ):
++            eq_inst = self._get_producer(div_check_op)
++            zero_inst = self._get_producer(zero_check_op)
++            if eq_inst is None or eq_inst.opcode != "eq":
++                continue
++            if zero_inst is None or zero_inst.opcode != "iszero":
++                continue
++
++            divisor = self._strip_assign(zero_inst.operands[0])
++            proof = self._mul_operands_from_div_check(eq_inst, divisor)
++            if proof is None:
++                continue
++
++            mul_inst, x_operand, y_operand = proof
++            x_range = self.range_analysis.get_range(x_operand, mul_inst)
++            y_range = self.range_analysis.get_range(y_operand, mul_inst)
++            if not self._range_is_non_negative(x_range):
++                continue
++            if not self._range_is_non_negative(y_range):
++                continue
++            return x_range.hi * y_range.hi <= UNSIGNED_MAX
++
++        return False
++
++    def _mul_operands_from_div_check(
++        self, eq_inst: IRInstruction, divisor: IROperand
++    ) -> tuple[IRInstruction, IROperand, IROperand] | None:
++        for div_op, expected_op in (
++            (eq_inst.operands[-1], eq_inst.operands[-2]),
++            (eq_inst.operands[-2], eq_inst.operands[-1]),
++        ):
++            div_inst = self._get_producer(div_op)
++            if div_inst is None or div_inst.opcode != "div":
++                continue
++
++            dividend = self._strip_assign(div_inst.operands[-1])
++            div_divisor = self._strip_assign(div_inst.operands[-2])
++            if not self._operands_match(div_divisor, divisor):
++                continue
++
++            mul_inst = self._get_producer(dividend)
++            if mul_inst is None or mul_inst.opcode != "mul":
++                continue
++
++            x_operand = self._strip_assign(expected_op)
++            if self._operands_match(mul_inst.operands[-1], x_operand):
++                return mul_inst, mul_inst.operands[-1], mul_inst.operands[-2]
++            if self._operands_match(mul_inst.operands[-2], x_operand):
++                return mul_inst, mul_inst.operands[-2], mul_inst.operands[-1]
++
++        return None
++
++    def _try_eliminate_divisor_check(self, assert_inst: IRInstruction) -> bool:
++        operand = assert_inst.operands[0]
++        outer = self._get_producer(operand)
++        if outer is None or outer.opcode != "iszero":
++            return False
++
++        inner = self._get_producer(outer.operands[0])
++        if inner is None or inner.opcode != "iszero":
++            return False
++
++        divisor = inner.operands[0]
++        divisor_range = self.range_analysis.get_range(divisor, assert_inst)
++        if divisor_range.is_empty or divisor_range.is_top:
++            return False
++        return divisor_range.lo > 0 or divisor_range.hi < 0
++
+     def _get_producer(self, operand: IROperand) -> IRInstruction | None:
+         """Get the instruction that produces this operand."""
+         if not isinstance(operand, IRVariable):
+             return None
+         return self.dfg.get_producing_instruction(operand)
+ 
++    def _strip_assign(self, operand: IROperand) -> IROperand:
++        while isinstance(operand, IRVariable):
++            inst = self.dfg.get_producing_instruction(operand)
++            if inst is None or inst.opcode != "assign":
++                break
++            operand = inst.operands[-1]
++        return operand
++
+     def _operands_match(self, op1: IROperand, op2: IROperand) -> bool:
+         """Check if two operands refer to the same value."""
+-        return op1 == op2
++        return self._strip_assign(op1) == self._strip_assign(op2)
+ 
+     def _range_is_non_negative(self, value_range: ValueRange) -> bool:
+         """Return True if the range is known, non-empty, and non-negative."""
+diff --git a/vyper/venom/passes/assume_elimination.py b/vyper/venom/passes/assume_elimination.py
+new file mode 100644
+index 0000000..033e7ad
+--- /dev/null
++++ b/vyper/venom/passes/assume_elimination.py
+@@ -0,0 +1,19 @@
++from vyper.venom.analysis import DFGAnalysis, LivenessAnalysis
++from vyper.venom.analysis.variable_range import VariableRangeAnalysis
++from vyper.venom.passes.base_pass import IRPass
++
++
++class AssumeEliminationPass(IRPass):
++    def run_pass(self):
++        changes = 0
++        for bb in self.function.get_basic_blocks():
++            for inst in bb.instructions:
++                if inst.opcode == "assume":
++                    inst.make_nop()
++                    changes += 1
++
++        if changes > 0:
++            self.analyses_cache.invalidate_analysis(VariableRangeAnalysis)
++            self.analyses_cache.invalidate_analysis(DFGAnalysis)
++            self.analyses_cache.invalidate_analysis(LivenessAnalysis)
++        return changes

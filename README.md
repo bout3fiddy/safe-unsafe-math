@@ -15,6 +15,8 @@ scripts/bootstrap-vyper.sh
 scripts/run_experiments.py
 ```
 
+The vendored Vyper checkout under `.deps/vyper` stays ignored. Local compiler changes are tracked as `patches/vyper-venom-assume-arithmetic.patch`, and `scripts/bootstrap-vyper.sh` applies that patch after cloning/updating Vyper.
+
 The runner compiles both examples with Venom at `-O 2` and `-O 3`, writes bytecode/opcode/IR artifacts under `artifacts/latest/`, and prints a compact size/check summary.
 By default it also prints final runtime IR lines containing `assert`, `revert`, `iszero`, `lt`, or `gt`; use `scripts/run_experiments.py --print-full-ir` to dump the full final runtime IR to the terminal.
 
@@ -22,6 +24,7 @@ By default it also prints final runtime IR lines containing `assert`, `revert`, 
 
 - `contracts/get_p_safe.vy` contains `get_p_safe`.
 - `contracts/get_p_safe_asserted.vy` contains `get_p_safe_asserted`, which adds conservative top-of-function bounds before the checked formula.
+- `contracts/get_p_safe_assumed.vy` contains `get_p_safe_assumed`, which uses local `# pragma venom-assume ...` comments consumed by the vendored compiler fork.
 - `contracts/get_p_unsafe.vy` contains `get_p_unsafe`.
 
 The current Venom `O3` pipeline contains the assert and add/sub overflow eliminators. `O2` is included as a control.
