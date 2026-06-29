@@ -1,0 +1,27 @@
+# Safe/Unsafe Math Venom Experiments
+
+This folder is a small lab for checking how current Vyper Venom handles readable checked math compared with `unsafe_*` math.
+
+Current upstream facts checked on 2026-06-29:
+
+- `vyperlang/vyper#4790` merged on 2026-01-28 and added flow-sensitive `VariableRangeAnalysis` plus `AssertEliminationPass`.
+- `vyperlang/vyper#4826` merged on 2026-03-21 and added range-analysis based elimination for provably safe add/sub overflow checks.
+- The local harness uses latest `vyperlang/vyper@master`, so reruns may include later Venom changes too. The exact commit is written into `artifacts/latest/summary.json`.
+
+## Run
+
+```sh
+scripts/bootstrap-vyper.sh
+scripts/run_experiments.py
+```
+
+The runner compiles both examples with Venom at `-O 2` and `-O 3`, writes bytecode/opcode/IR artifacts under `artifacts/latest/`, and prints a compact size/check summary.
+By default it also prints final runtime IR lines containing `assert`, `revert`, `iszero`, `lt`, or `gt`; use `scripts/run_experiments.py --print-full-ir` to dump the full final runtime IR to the terminal.
+
+## Contracts
+
+- `contracts/get_p_safe.vy` contains `get_p_safe`.
+- `contracts/get_p_safe_asserted.vy` contains `get_p_safe_asserted`, which adds conservative top-of-function bounds before the checked formula.
+- `contracts/get_p_unsafe.vy` contains `get_p_unsafe`.
+
+The current Venom `O3` pipeline contains the assert and add/sub overflow eliminators. `O2` is included as a control.
