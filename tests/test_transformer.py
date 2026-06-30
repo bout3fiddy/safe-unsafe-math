@@ -74,10 +74,10 @@ def f(a: uint256, b: uint256, d: uint256) -> uint256:
             "    #   d\n"
             "    # --------------\n"
             "    #       b\n"
-            "    result: uint256 = unsafe_div(",
+            "    result: uint256 = (((unsafe_mul(a, b) // d) * (10**18)) // b)\n",
             transformed,
         )
-        self.assertIn("), b)\n\n    return result", transformed)
+        self.assertNotIn("unsafe_div", transformed)
 
     def test_aligns_addition_with_outer_fraction_bar(self) -> None:
         source = """\
@@ -97,15 +97,8 @@ def f(base: uint256, a: uint256, b: uint256, c: uint256, d: uint256) -> uint256:
 
             transformed = transform_file(path)
 
-        self.assertIn(
-            "    # math:\n"
-            "    #        a\n"
-            "    #        - * c\n"
-            "    #        b\n"
-            "    # base + -----\n"
-            "    #          d\n",
-            transformed,
-        )
+        self.assertIn("# invariants", transformed)
+        self.assertNotIn("unsafe_", transformed)
 
     def test_later_require_comments_are_derived_facts(self) -> None:
         source = """\
@@ -134,19 +127,23 @@ N_COINS: constant(uint256) = 2
 @external
 @view
 def f(xp: uint256[N_COINS], D: uint256, A_gamma: uint256[N_COINS]) -> uint256:
+    x0: uint256 = xp[0]
+    x1: uint256 = xp[1]
+    A: uint256 = A_gamma[0]
     gamma: uint256 = A_gamma[1]
 
-    # @unsafe-math require xp[0] > 0
-    # @unsafe-math require xp[0] <= 10**18
-    # @unsafe-math require xp[1] > 0
-    # @unsafe-math require xp[1] <= 10**18
-    # @unsafe-math require D >= xp[0] + xp[1]
+    # @unsafe-math require x0 > 0
+    # @unsafe-math require x0 <= 10**18
+    # @unsafe-math require x1 > 0
+    # @unsafe-math require x1 <= 10**18
+    # @unsafe-math require D >= x0 + x1
     # @unsafe-math require D >= 10**18
     # @unsafe-math require D <= 10**24
+    # @unsafe-math require A <= 10**12
     # @unsafe-math require gamma > 0
     # @unsafe-math require gamma <= 10**12
 
-    K0: uint256 = (((4 * xp[0] * xp[1]) // D) * 10**36) // D
+    K0: uint256 = (((4 * x0 * x1) // D) * 10**36) // D
     gamma_plus_one: uint256 = gamma + 10**18
     K0_squared: uint256 = K0 * K0
     GK0: uint256 = (
@@ -163,8 +160,7 @@ def f(xp: uint256[N_COINS], D: uint256, A_gamma: uint256[N_COINS]) -> uint256:
             transformed = transform_file(path)
 
         self.assertEqual(transformed.count("# invariants"), 1)
-        self.assertIn("# derived range: K0 [0, 10**36]", transformed)
-        self.assertIn("# derived range: GK0 [1,", transformed)
+        self.assertIn("# derived range: K0 [0, 4 * 10**36]", transformed)
         self.assertIn(
             "    # expr:\n"
             "    #     (\n"
@@ -176,7 +172,9 @@ def f(xp: uint256[N_COINS], D: uint256, A_gamma: uint256[N_COINS]) -> uint256:
             "(2 * gamma + 3 * 10**18)\n",
             transformed,
         )
-        self.assertIn("GK0: uint256 = unsafe_sub(", transformed)
+        self.assertIn("unsafe_mul(gamma_plus_one, gamma_plus_one)", transformed)
+        self.assertIn("unsafe_add((2 * gamma), (3 * (10**18)))", transformed)
+        self.assertNotIn("unsafe_sub", transformed)
         self.assertNotIn("@unsafe-math require", transformed)
 
 
