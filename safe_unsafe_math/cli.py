@@ -150,7 +150,7 @@ class SourceTransformer:
             self.output.append(line)
             self.index += 1
 
-        return "".join(self.output)
+        return "".join(self.output).rstrip() + "\n"
 
     def start_function(self) -> None:
         self.in_function = True
@@ -235,10 +235,10 @@ class SourceTransformer:
         result = expression_rewriter.rewrite(node, expression_indent)
 
         if result.changed:
-            source_expr = render_source_expr(node)
-            math_lines = render_math_lines(node)
-            self.output.extend(comment_block(match.indent, "expr", [source_expr], math_lines))
+            self.output.extend(expression_comment(match.indent, match.expression))
             self.output.extend(format_statement(match.indent, match.prefix, result.text))
+            if self.index < len(self.lines) and not self.lines[self.index].strip():
+                self.index += 1
         else:
             self.output.extend(statement_lines)
 
@@ -615,68 +615,6 @@ def operator_text(op: ast.operator) -> str:
     return ast.unparse(op)
 
 
-@dataclass
-class MathBox:
-    lines: list[str]
-    baseline: int
-
-    @property
-    def width(self) -> int:
-        return max((len(line) for line in self.lines), default=0)
-
-
-def render_math_lines(node: ast.AST) -> list[str]:
-    if not should_render_math_box(node):
-        return []
-    box = render_math_box(node)
-    return [line.rstrip() for line in box.lines]
-
-
-def render_math_box(node: ast.AST) -> MathBox:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv):
-        top = render_math_box(node.left)
-        bottom = render_math_box(node.right)
-        width = max(top.width, bottom.width, 8)
-        lines = center_lines(top.lines, width)
-        lines.append("-" * width)
-        lines.extend(center_lines(bottom.lines, width))
-        return MathBox(lines, len(top.lines))
-
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        left = render_math_box(node.left)
-        right = render_math_box(node.right)
-        if contains_division(node.left):
-            suffix = f" * {render_source_expr(node.right)}"
-            lines = left.lines[:]
-            lines[left.baseline] = lines[left.baseline] + suffix
-            return MathBox(lines, left.baseline)
-        if contains_division(node.right):
-            prefix = f"{render_source_expr(node.left)} * "
-            lines = right.lines[:]
-            lines[right.baseline] = prefix + lines[right.baseline]
-            return MathBox(lines, right.baseline)
-
-    return MathBox([render_source_expr(node)], 0)
-
-
-def center_lines(lines: list[str], width: int) -> list[str]:
-    return [line.center(width).rstrip() for line in lines]
-
-
-def contains_division(node: ast.AST) -> bool:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv):
-        return True
-    return any(contains_division(child) for child in ast.iter_child_nodes(node))
-
-
-def should_render_math_box(node: ast.AST) -> bool:
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv):
-        return True
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
-        return contains_division(node.left) or contains_division(node.right)
-    return False
-
-
 def comment_block(
     indent: str,
     title: str,
@@ -694,9 +632,17 @@ def comment_block(
     return lines
 
 
+def expression_comment(
+    indent: str,
+    expression: str,
+) -> list[str]:
+    return [f"{indent}# expr: {expression}\n"]
+
+
 def format_statement(indent: str, prefix: str, expression: str) -> list[str]:
     expression_lines = expression.splitlines()
     lines = [f"{indent}{prefix}{expression_lines[0]}\n"]
     for line in expression_lines[1:]:
         lines.append(f"{line}\n")
+    lines.append("\n")
     return lines
