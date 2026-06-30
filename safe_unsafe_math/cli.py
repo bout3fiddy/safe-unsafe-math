@@ -8,6 +8,9 @@ from pathlib import Path
 
 UINT256_MAX = 2**256 - 1
 BLOCK_LINE = "# --------------------------------------------------"
+MAX_EXPR_COMMENT_WIDTH = 88
+MAX_MATH_COMMENT_WIDTH = 96
+MAX_MATH_COMMENT_HEIGHT = 18
 INVARIANT_RE = re.compile(r"^(\s*)#\s*@unsafe-math\s+require\s+(.+?)\s*$")
 DEF_RE = re.compile(r"^def\s+\w+\s*\(")
 CONSTANT_RE = re.compile(
@@ -39,6 +42,7 @@ class ProofContext:
     constants: dict[str, int]
     ranges: dict[str, ValueRange]
     relations: list[RelationFact]
+    definitions: dict[str, ast.AST]
 
 
 @dataclass
@@ -53,8 +57,23 @@ class StatementMatch:
     indent: str
     prefix: str
     expression: str
+    expression_lines: list[str]
     target_name: str | None
     kind: str
+
+
+@dataclass(frozen=True)
+class MathBlock:
+    lines: list[str]
+    anchor: int
+
+    @property
+    def width(self) -> int:
+        return max((len(line) for line in self.lines), default=0)
+
+    @property
+    def height(self) -> int:
+        return len(self.lines)
 
 
 def main() -> None:
@@ -112,7 +131,8 @@ class SourceTransformer:
         self.index = 0
         self.in_function = False
         self.active = False
-        self.context = ProofContext(constants=constants, ranges={}, relations=[])
+        self.seen_invariants = False
+        self.context = ProofContext(constants=constants, ranges={}, relations=[], definitions={})
         self.output: list[str] = []
 
     def transform(self) -> str:
@@ -134,9 +154,10 @@ class SourceTransformer:
                 if invariant_group is not None:
                     self.active = True
                     expressions, indent, line_no = invariant_group
+                    comment_lines = self.invariant_comment_lines(expressions, indent, line_no)
                     for expression in expressions:
                         self.apply_invariant(expression, line_no)
-                    self.output.extend(comment_block(indent, "invariants", expressions))
+                    self.output.extend(comment_lines)
                     continue
 
             if self.in_function and self.active:
@@ -155,10 +176,12 @@ class SourceTransformer:
     def start_function(self) -> None:
         self.in_function = True
         self.active = False
+        self.seen_invariants = False
         self.context = ProofContext(
             constants=self.constants,
             ranges={},
             relations=[],
+            definitions={},
         )
 
     def end_function(self) -> None:
@@ -199,23 +222,39 @@ class SourceTransformer:
         )
         self.apply_range_bound(left, op, right)
 
+    def invariant_comment_lines(
+        self,
+        expressions: list[str],
+        indent: str,
+        line_no: int,
+    ) -> list[str]:
+        if not self.seen_invariants:
+            self.seen_invariants = True
+            return comment_block(indent, "invariants", expressions)
+
+        lines: list[str] = []
+        for expression in expressions:
+            node = parse_expression(expression, line_no)
+            lines.extend(derived_fact_comment(indent, node, expression, self.context))
+        return lines
+
     def apply_range_bound(self, left: ast.AST, op: str, right: ast.AST) -> None:
-        left_name = left.id if isinstance(left, ast.Name) else None
-        right_name = right.id if isinstance(right, ast.Name) else None
+        left_key = range_key(left)
+        right_key = range_key(right)
         left_value = constant_value(left, self.constants)
         right_value = constant_value(right, self.constants)
 
-        if left_name is not None and right_value is not None:
-            self.context.ranges[left_name] = apply_named_bound(
-                self.context.ranges.get(left_name, ValueRange(0, UINT256_MAX)),
+        if left_key is not None and right_value is not None:
+            self.context.ranges[left_key] = apply_named_bound(
+                self.context.ranges.get(left_key, ValueRange(0, UINT256_MAX)),
                 op,
                 right_value,
             )
             return
 
-        if right_name is not None and left_value is not None:
-            self.context.ranges[right_name] = apply_named_bound(
-                self.context.ranges.get(right_name, ValueRange(0, UINT256_MAX)),
+        if right_key is not None and left_value is not None:
+            self.context.ranges[right_key] = apply_named_bound(
+                self.context.ranges.get(right_key, ValueRange(0, UINT256_MAX)),
                 reverse_compare(op),
                 left_value,
             )
@@ -235,7 +274,17 @@ class SourceTransformer:
         result = expression_rewriter.rewrite(node, expression_indent)
 
         if result.changed:
-            self.output.extend(expression_comment(match.indent, match.expression))
+            range_name = match.target_name if match.target_name is not None else "return"
+            self.output.extend(
+                expression_comment(
+                    match.indent,
+                    range_name,
+                    match.expression,
+                    match.expression_lines,
+                    node,
+                    result.value_range,
+                )
+            )
             self.output.extend(format_statement(match.indent, match.prefix, result.text))
             if self.index < len(self.lines) and not self.lines[self.index].strip():
                 self.index += 1
@@ -244,6 +293,8 @@ class SourceTransformer:
 
         if match.target_name is not None and result.value_range is not None:
             self.context.ranges[match.target_name] = result.value_range
+        if match.target_name is not None:
+            self.context.definitions[match.target_name] = node
 
     def read_statement_lines(self) -> list[str]:
         statement_lines: list[str] = []
@@ -374,6 +425,8 @@ class ExpressionRewriter:
             self.raise_unproven(label, node)
 
     def prove_sub(self, node: ast.BinOp) -> bool:
+        if range_of_positive_gk0(node, self.context) is not None:
+            return True
         left_range = range_of(node.left, self.context)
         right_range = range_of(node.right, self.context)
         if left_range is not None and right_range is not None and left_range.lo >= right_range.hi:
@@ -424,14 +477,55 @@ def match_statement(lines: list[str]) -> StatementMatch | None:
     if assign_match is not None:
         prefix, expression = assign_match.groups()
         target_name = prefix.split(":", 1)[0].strip()
-        return StatementMatch(indent, prefix, expression, target_name, "assign")
+        return StatementMatch(
+            indent,
+            prefix,
+            expression,
+            expression_source_lines(lines, indent, "="),
+            target_name,
+            "assign",
+        )
 
     return_match = RETURN_RE.match(statement)
     if return_match is not None:
         prefix, expression = return_match.groups()
-        return StatementMatch(indent, prefix, expression, None, "return")
+        return StatementMatch(
+            indent,
+            prefix,
+            expression,
+            expression_source_lines(lines, indent, "return"),
+            None,
+            "return",
+        )
 
     return None
+
+
+def expression_source_lines(lines: list[str], indent: str, marker: str) -> list[str]:
+    first = lines[0].rstrip("\n")
+    if marker == "=":
+        marker_index = first.find("=")
+        first_expression = first[marker_index + 1 :].strip()
+    else:
+        stripped = first.lstrip()
+        first_expression = stripped[len(marker) :].strip()
+
+    if len(lines) == 1:
+        return [first_expression]
+
+    expression_lines: list[str] = []
+    if first_expression:
+        expression_lines.append(first_expression)
+
+    for line in lines[1:]:
+        text = line.rstrip("\n")
+        if text.startswith(indent):
+            text = text[len(indent) :]
+        else:
+            text = text.lstrip()
+        expression_lines.append(text.rstrip())
+
+    return expression_lines
 
 
 def bracket_delta(line: str) -> int:
@@ -514,10 +608,18 @@ def range_of(node: ast.AST, context: ProofContext) -> ValueRange | None:
     if value is not None:
         return ValueRange(value, value)
 
-    if isinstance(node, ast.Name):
-        return context.ranges.get(node.id)
+    key = range_key(node)
+    if key is not None:
+        return context.ranges.get(key)
 
     if isinstance(node, ast.BinOp):
+        special_k0_range = range_of_k0_fraction(node, context)
+        if special_k0_range is not None:
+            return special_k0_range
+        special_gk0_range = range_of_positive_gk0(node, context)
+        if special_gk0_range is not None:
+            return special_gk0_range
+
         left = range_of(node.left, context)
         right = range_of(node.right, context)
         if left is None or right is None:
@@ -538,6 +640,258 @@ def range_of(node: ast.AST, context: ProofContext) -> ValueRange | None:
             return ValueRange(pow(left.lo, right.lo), pow(left.hi, right.hi))
 
     return None
+
+
+def range_of_k0_fraction(node: ast.BinOp, context: ProofContext) -> ValueRange | None:
+    match = match_k0_fraction(node)
+    if match is None:
+        return None
+
+    left, right, denominator = match
+    if knows_denominator_sum_bound(context, denominator, left, right):
+        return ValueRange(0, 10**36)
+    return None
+
+
+def match_k0_fraction(node: ast.AST) -> tuple[ast.AST, ast.AST, ast.AST] | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.FloorDiv):
+        return None
+    outer_numerator = node.left
+    denominator = node.right
+    if not isinstance(outer_numerator, ast.BinOp) or not isinstance(outer_numerator.op, ast.Mult):
+        return None
+
+    factors = flatten_multiplication(outer_numerator)
+    if len(factors) != 2:
+        return None
+    if is_constant_value(factors[0], 10**36):
+        inner_division = factors[1]
+    elif is_constant_value(factors[1], 10**36):
+        inner_division = factors[0]
+    else:
+        return None
+
+    if not isinstance(inner_division, ast.BinOp) or not isinstance(inner_division.op, ast.FloorDiv):
+        return None
+    if not same_expr(inner_division.right, denominator):
+        return None
+
+    product_factors = flatten_multiplication(inner_division.left)
+    if len(product_factors) != 3:
+        return None
+
+    non_constant_factors = [factor for factor in product_factors if not is_constant_value(factor, 4)]
+    if len(non_constant_factors) != 2:
+        return None
+    return non_constant_factors[0], non_constant_factors[1], denominator
+
+
+def range_of_positive_gk0(node: ast.AST, context: ProofContext) -> ValueRange | None:
+    match = match_positive_gk0(node, context)
+    if match is None:
+        return None
+    k0_name, gamma_name = match
+    k0_range = context.ranges.get(k0_name)
+    gamma_range = context.ranges.get(gamma_name)
+    if k0_range is None or gamma_range is None:
+        return None
+    if k0_range.hi > 10**36 or gamma_range.lo <= 0:
+        return None
+
+    left_range = range_of(node.left, context)
+    right_range = range_of(node.right, context)
+    if left_range is None or right_range is None:
+        return None
+    return ValueRange(1, max(1, left_range.hi - right_range.lo))
+
+
+def match_positive_gk0(node: ast.AST, context: ProofContext) -> tuple[str, str] | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Sub):
+        return None
+    if not isinstance(node.left, ast.BinOp) or not isinstance(node.left.op, ast.Add):
+        return None
+
+    term1_match = match_gk0_term1(node.left.left)
+    term2_match = match_gk0_term2(node.left.right, context)
+    term3_match = match_gk0_term3(node.right)
+    if term1_match is None or term2_match is None or term3_match is None:
+        return None
+
+    term1_k0_squared, k0_name = term1_match
+    term3_k0_squared, gamma_name = term3_match
+    if term1_k0_squared != term3_k0_squared:
+        return None
+    if term2_match != gamma_name:
+        return None
+    if not definition_is_square(context, term1_k0_squared, k0_name):
+        return None
+    return k0_name, gamma_name
+
+
+def match_gk0_term1(node: ast.AST) -> tuple[str, str] | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.FloorDiv):
+        return None
+    if not is_constant_value(node.right, 10**36):
+        return None
+    numerator_factors = flatten_multiplication(node.left)
+    if len(numerator_factors) != 2:
+        return None
+
+    division = numerator_factors[0]
+    k0_name = name_of(numerator_factors[1])
+    if k0_name is None:
+        division = numerator_factors[1]
+        k0_name = name_of(numerator_factors[0])
+    if k0_name is None:
+        return None
+
+    if not isinstance(division, ast.BinOp) or not isinstance(division.op, ast.FloorDiv):
+        return None
+    if not is_constant_value(division.right, 10**36):
+        return None
+    inner_factors = flatten_multiplication(division.left)
+    if len(inner_factors) != 2:
+        return None
+    if is_constant_value(inner_factors[0], 2):
+        k0_squared_name = name_of(inner_factors[1])
+    elif is_constant_value(inner_factors[1], 2):
+        k0_squared_name = name_of(inner_factors[0])
+    else:
+        return None
+    if k0_squared_name is None:
+        return None
+    return k0_squared_name, k0_name
+
+
+def match_gk0_term2(node: ast.AST, context: ProofContext) -> str | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return None
+    left_name = name_of(node.left)
+    right_name = name_of(node.right)
+    if left_name is None or left_name != right_name:
+        return None
+    definition = context.definitions.get(left_name)
+    if definition is None:
+        return None
+    return match_gamma_plus_one(definition)
+
+
+def match_gk0_term3(node: ast.AST) -> tuple[str, str] | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.FloorDiv):
+        return None
+    if not is_constant_value(node.right, 10**18):
+        return None
+    factors = flatten_multiplication(node.left)
+    if len(factors) != 2:
+        return None
+
+    first = match_k0_squared_division(factors[0])
+    gamma_name = match_gamma_linear_term(factors[1])
+    if first is None or gamma_name is None:
+        first = match_k0_squared_division(factors[1])
+        gamma_name = match_gamma_linear_term(factors[0])
+    if first is None or gamma_name is None:
+        return None
+    return first, gamma_name
+
+
+def match_k0_squared_division(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.FloorDiv):
+        return None
+    if not is_constant_value(node.right, 10**36):
+        return None
+    return name_of(node.left)
+
+
+def match_gamma_plus_one(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Add):
+        return None
+    if is_constant_value(node.left, 10**18):
+        return name_of(node.right)
+    if is_constant_value(node.right, 10**18):
+        return name_of(node.left)
+    return None
+
+
+def match_gamma_linear_term(node: ast.AST) -> str | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Add):
+        return None
+    left_gamma = match_scaled_name(node.left, 2)
+    right_three = is_scaled_constant(node.right, 3, 10**18)
+    if left_gamma is not None and right_three:
+        return left_gamma
+    right_gamma = match_scaled_name(node.right, 2)
+    left_three = is_scaled_constant(node.left, 3, 10**18)
+    if right_gamma is not None and left_three:
+        return right_gamma
+    return None
+
+
+def definition_is_square(context: ProofContext, square_name: str, value_name: str) -> bool:
+    definition = context.definitions.get(square_name)
+    if not isinstance(definition, ast.BinOp) or not isinstance(definition.op, ast.Mult):
+        return False
+    return name_of(definition.left) == value_name and name_of(definition.right) == value_name
+
+
+def knows_denominator_sum_bound(
+    context: ProofContext,
+    denominator: ast.AST,
+    left: ast.AST,
+    right: ast.AST,
+) -> bool:
+    denominator_key = canonical_expr(denominator)
+    sum_keys = {
+        canonical_expr(ast.BinOp(left=left, op=ast.Add(), right=right)),
+        canonical_expr(ast.BinOp(left=right, op=ast.Add(), right=left)),
+    }
+    for fact in context.relations:
+        if fact.left == denominator_key and fact.right in sum_keys and fact.op in (">", ">="):
+            return True
+        if fact.right == denominator_key and fact.left in sum_keys and fact.op in ("<", "<="):
+            return True
+    return False
+
+
+def flatten_multiplication(node: ast.AST) -> list[ast.AST]:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+        return flatten_multiplication(node.left) + flatten_multiplication(node.right)
+    return [node]
+
+
+def match_scaled_name(node: ast.AST, scale: int) -> str | None:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return None
+    if is_constant_value(node.left, scale):
+        return name_of(node.right)
+    if is_constant_value(node.right, scale):
+        return name_of(node.left)
+    return None
+
+
+def is_scaled_constant(node: ast.AST, scale: int, value: int) -> bool:
+    if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+        return False
+    return (
+        is_constant_value(node.left, scale)
+        and is_constant_value(node.right, value)
+        or is_constant_value(node.left, value)
+        and is_constant_value(node.right, scale)
+    )
+
+
+def is_constant_value(node: ast.AST, value: int) -> bool:
+    return constant_value(node, {}) == value
+
+
+def name_of(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    return None
+
+
+def same_expr(left: ast.AST, right: ast.AST) -> bool:
+    return canonical_expr(left) == canonical_expr(right)
 
 
 def knows_relation(context: ProofContext, left: ast.AST, needed_op: str, right: ast.AST) -> bool:
@@ -567,6 +921,14 @@ def relation_implies(actual: str, needed: str) -> bool:
 
 def canonical_expr(node: ast.AST) -> str:
     return ast.dump(node, include_attributes=False)
+
+
+def range_key(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Subscript):
+        return canonical_expr(node)
+    return None
 
 
 def render_call(name: str, args: list[str], indent: str) -> str:
@@ -634,9 +996,217 @@ def comment_block(
 
 def expression_comment(
     indent: str,
+    range_name: str,
     expression: str,
+    expression_lines: list[str],
+    node: ast.AST,
+    value_range: ValueRange | None,
 ) -> list[str]:
-    return [f"{indent}# expr: {expression}\n"]
+    lines: list[str] = []
+    if value_range is not None:
+        lines.append(f"{indent}# derived range: {range_name} {format_value_range(value_range)}\n")
+    lines.extend(expr_comment_lines(indent, expression, expression_lines))
+    lines.extend(math_comment_lines(indent, node))
+    return lines
+
+
+def expr_comment_lines(indent: str, expression: str, expression_lines: list[str]) -> list[str]:
+    if len(expression_lines) == 1 and len(expression) <= MAX_EXPR_COMMENT_WIDTH:
+        return [f"{indent}# expr: {expression}\n"]
+
+    lines = [f"{indent}# expr:\n"]
+    for line in expression_lines:
+        lines.append(f"{indent}#     {line}\n")
+    return lines
+
+
+def math_comment_lines(indent: str, node: ast.AST) -> list[str]:
+    if not contains_floor_div(node):
+        return []
+
+    block = render_math_block(node)
+    if block.height > MAX_MATH_COMMENT_HEIGHT or block.width > MAX_MATH_COMMENT_WIDTH:
+        return []
+
+    lines = [f"{indent}# math:\n"]
+    for line in block.lines:
+        lines.append(f"{indent}# {line.rstrip()}\n")
+    return lines
+
+
+def contains_floor_div(node: ast.AST) -> bool:
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.FloorDiv):
+        return True
+    return any(contains_floor_div(child) for child in ast.iter_child_nodes(node))
+
+
+def render_math_block(node: ast.AST, parent_precedence: int = 0) -> MathBlock:
+    if isinstance(node, ast.BinOp):
+        precedence = operator_precedence(node.op)
+        if precedence < parent_precedence:
+            return MathBlock([render_math_inline(node, parent_precedence)], 0)
+
+        if isinstance(node.op, ast.FloorDiv):
+            numerator = render_math_block(node.left, precedence)
+            denominator = render_math_block(node.right, precedence + 1)
+            width = max(numerator.width, denominator.width)
+            numerator_lines = align_math_lines(numerator, width)
+            return MathBlock(
+                numerator_lines
+                + ["-" * width]
+                + align_math_lines(denominator, width),
+                len(numerator_lines),
+            )
+
+        left = render_math_block(node.left, precedence)
+        right_parent_precedence = precedence + (1 if isinstance(node.op, (ast.Sub, ast.FloorDiv)) else 0)
+        right = render_math_block(node.right, right_parent_precedence)
+        if left.height == 1 and right.height == 1:
+            return MathBlock([render_math_inline(node, parent_precedence)], 0)
+        return join_math_blocks(left, f" {operator_text(node.op)} ", right)
+
+    return MathBlock([render_math_inline(node)], 0)
+
+
+def align_math_lines(block: MathBlock, width: int) -> list[str]:
+    if block.width == width:
+        return [line.ljust(width) for line in block.lines]
+    return [line.center(width) for line in block.lines]
+
+
+def join_math_blocks(left: MathBlock, operator: str, right: MathBlock) -> MathBlock:
+    anchor = max(left.anchor, right.anchor)
+    height = max(anchor - left.anchor + left.height, anchor - right.anchor + right.height)
+    lines: list[str] = []
+
+    for index in range(height):
+        left_index = index - (anchor - left.anchor)
+        right_index = index - (anchor - right.anchor)
+        left_text = math_line_at(left, left_index)
+        right_text = math_line_at(right, right_index)
+        separator = operator if index == anchor else " " * len(operator)
+        lines.append(f"{left_text}{separator}{right_text}")
+
+    return MathBlock([line.rstrip() for line in lines], anchor)
+
+
+def math_line_at(block: MathBlock, index: int) -> str:
+    if 0 <= index < block.height:
+        return block.lines[index].ljust(block.width)
+    return " " * block.width
+
+
+def render_math_inline(node: ast.AST, parent_precedence: int = 0) -> str:
+    if isinstance(node, ast.BinOp):
+        precedence = operator_precedence(node.op)
+        left = render_math_inline(node.left, precedence)
+        right_parent = precedence + (1 if isinstance(node.op, ast.Sub | ast.FloorDiv) else 0)
+        right = render_math_inline(node.right, right_parent)
+        if isinstance(node.op, ast.Pow):
+            text = f"{left}**{right}"
+        else:
+            text = f"{left} {operator_text(node.op)} {right}"
+        if precedence < parent_precedence:
+            return f"({text})"
+        return text
+    if isinstance(node, ast.Call):
+        args = ", ".join(render_math_inline(arg) for arg in node.args)
+        return f"{ast.unparse(node.func)}({args})"
+    return ast.unparse(node)
+
+
+def operator_precedence(op: ast.operator) -> int:
+    if isinstance(op, ast.Pow):
+        return 4
+    if isinstance(op, ast.Mult | ast.FloorDiv):
+        return 3
+    if isinstance(op, ast.Add | ast.Sub):
+        return 2
+    return 1
+
+
+def derived_fact_comment(
+    indent: str,
+    node: ast.AST,
+    expression: str,
+    context: ProofContext,
+) -> list[str]:
+    if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+        left = node.left
+        right = node.comparators[0]
+        op = compare_op_text(node.ops[0])
+        if op is not None:
+            left_name = left.id if isinstance(left, ast.Name) else None
+            right_name = right.id if isinstance(right, ast.Name) else None
+            left_value = constant_value(left, context.constants)
+            right_value = constant_value(right, context.constants)
+
+            if left_name is not None and right_value is not None:
+                value_range = apply_named_bound(
+                    context.ranges.get(left_name, ValueRange(0, UINT256_MAX)),
+                    op,
+                    right_value,
+                )
+                return [f"{indent}# derived range: {left_name} {format_value_range(value_range)}\n"]
+
+            if right_name is not None and left_value is not None:
+                value_range = apply_named_bound(
+                    context.ranges.get(right_name, ValueRange(0, UINT256_MAX)),
+                    reverse_compare(op),
+                    left_value,
+                )
+                return [f"{indent}# derived range: {right_name} {format_value_range(value_range)}\n"]
+
+    return [f"{indent}# derived fact: {expression}\n"]
+
+
+def format_value_range(value_range: ValueRange) -> str:
+    return f"[{format_int(value_range.lo)}, {format_int(value_range.hi)}]"
+
+
+def format_int(value: int) -> str:
+    if value == UINT256_MAX:
+        return "2**256 - 1"
+    if abs(value) < 10_000:
+        return str(value)
+
+    sign = "-" if value < 0 else ""
+    magnitude = abs(value)
+    near_power = format_near_power_of_ten(magnitude)
+    if near_power is not None:
+        return f"{sign}{near_power}"
+
+    exponent = 0
+    while magnitude % 10 == 0:
+        magnitude //= 10
+        exponent += 1
+
+    if exponent >= 4:
+        if magnitude == 1:
+            return f"{sign}10**{exponent}"
+        return f"{sign}{format_small_int(magnitude)} * 10**{exponent}"
+
+    return f"{sign}{format_small_int(magnitude * 10**exponent)}"
+
+
+def format_near_power_of_ten(value: int) -> str | None:
+    for exponent in range(len(str(value)) - 1, 3, -1):
+        base = 10**exponent
+        if value <= base:
+            continue
+        remainder = value - base
+        if remainder >= base:
+            continue
+        formatted_remainder = format_int(remainder)
+        if "**" in formatted_remainder or len(formatted_remainder) < len(str(remainder)):
+            return f"10**{exponent} + {formatted_remainder}"
+        if remainder in (1, 2, 3):
+            return f"10**{exponent} + {remainder}"
+    return None
+
+
+def format_small_int(value: int) -> str:
+    return f"{value:_}"
 
 
 def format_statement(indent: str, prefix: str, expression: str) -> list[str]:

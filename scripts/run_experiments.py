@@ -11,9 +11,9 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 CONTRACTS = (
-    ROOT_DIR / "contracts" / "get_p_safe.vy",
-    ROOT_DIR / "contracts" / "get_p_safe_asserted.vy",
     ROOT_DIR / "contracts" / "get_p_safe_assumed.vy",
+    ROOT_DIR / "contracts" / "get_p_transform.vy",
+    ROOT_DIR / "contracts" / "get_p_transform.unsafe.vy",
     ROOT_DIR / "contracts" / "get_p_unsafe.vy",
 )
 ARTIFACT_DIR = ROOT_DIR / "artifacts" / "latest"
